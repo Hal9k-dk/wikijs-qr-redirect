@@ -1,0 +1,15 @@
+services:
+  qr-redirect:
+    build: .
+    network_mode: host
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      QR_OVERRIDES_FILE: /run/config/qr-overrides.json
+    volumes:
+      - qr-redirect-state:/var/lib/qr-redirect
+      - ./qr-overrides.json:/run/config/qr-overrides.json:ro
+
+volumes:
+  qr-redirect-state:
