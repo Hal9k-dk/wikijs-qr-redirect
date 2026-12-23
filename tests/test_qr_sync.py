@@ -20,6 +20,7 @@ class FakeApi:
         self.pages = pages
         self.contents = contents
         self.fetches = []
+        self.updates = []
 
     def list_pages(self):
         return self.pages
@@ -27,6 +28,10 @@ class FakeApi:
     def get_page_content(self, page):
         self.fetches.append(page.id)
         return self.contents[page.id]
+
+    def update_page_content(self, page, content, render):
+        self.updates.append((page.id, content, render))
+        self.contents[page.id] = content
 
 
 class QrSyncTests(unittest.TestCase):
@@ -87,6 +92,45 @@ class QrSyncTests(unittest.TestCase):
         self.assertEqual(request.get_header("Authorization"), "Bearer secret-token")
         self.assertEqual(content, "HQR12")
 
+    def test_catalog_update_uses_write_token_and_rendered_content(self):
+        api = WikiJsApi(
+            "http://127.0.0.1:3000",
+            "site-id",
+            "read-token",
+            "en",
+            "write-token",
+        )
+        page = Page("page-id", "qr", "QR codes", "en", "1")
+
+        class FakeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return None
+
+            def read(self):
+                return b'{"ok":true}'
+
+        with patch("qr_sync.urllib.request.urlopen", return_value=FakeResponse()) as urlopen:
+            api.update_page_content(page, "# QR codes", "<h1>QR codes</h1>")
+
+        request = urlopen.call_args.args[0]
+        self.assertEqual(request.get_method(), "PATCH")
+        self.assertEqual(
+            request.full_url,
+            "http://127.0.0.1:3000/_api/sites/site-id/pages/page-id",
+        )
+        self.assertEqual(request.get_header("Authorization"), "Bearer write-token")
+        self.assertEqual(
+            json.loads(request.data),
+            {
+                "content": "# QR codes",
+                "render": "<h1>QR codes</h1>",
+                "reasonForChange": "Refresh QR code mapping",
+            },
+        )
+
     def test_sync_generates_map_and_excludes_catalog_page(self):
         pages = [
             Page("1", "equipment/tool", "A <tool>", "en", "1"),
@@ -122,6 +166,76 @@ class QrSyncTests(unittest.TestCase):
         self.assertIn("A &lt;tool&gt;", mapping)
         self.assertEqual(set(data), {"HQR12", "HQR3"})
         self.assertEqual(reloads, [True])
+
+    def test_sync_updates_existing_wiki_catalog_page(self):
+        pages = [
+            Page("1", "equipment/tool", "A <tool>", "en", "1"),
+            Page("2", "qr", "QR codes", "en", "1"),
+        ]
+        api = FakeApi(pages, {"1": "HQR12", "2": "Old catalog"})
+        with tempfile.TemporaryDirectory() as temp_dir:
+            sync = QrSynchronizer(
+                api,
+                Path(temp_dir),
+                "https://wiki.example.test",
+                "https://wiki.example.test/not-found",
+                {"qr"},
+                {},
+                catalog_path="qr",
+            )
+            sync.sync_once()
+
+        self.assertEqual(len(api.updates), 1)
+        page_id, content, rendered = api.updates[0]
+        self.assertEqual(page_id, "2")
+        self.assertIn("[HQR12](https://wiki.example.test/equipment/tool)", content)
+        self.assertIn(">A &lt;tool&gt;</a>", rendered)
+        self.assertEqual(api.contents["2"], content)
+
+    def test_duplicate_failure_is_published_with_last_valid_map(self):
+        pages = [
+            Page("1", "equipment/tool-a", "Tool A", "en", "1"),
+            Page("2", "equipment/tool-b", "Tool B", "en", "1"),
+            Page("3", "qr", "QR codes", "en", "1"),
+        ]
+        api = FakeApi(
+            pages,
+            {"1": "HQR12", "2": "HQR12", "3": "Old catalog"},
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output = Path(temp_dir)
+            (output / "qr-map.json").write_text(
+                json.dumps(
+                    {
+                        "HQR8": {
+                            "path": "equipment/old-tool",
+                            "title": "Old tool",
+                            "url": "https://wiki.example.test/equipment/old-tool",
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            sync = QrSynchronizer(
+                api,
+                output,
+                "https://wiki.example.test",
+                "https://wiki.example.test/not-found",
+                {"qr"},
+                {},
+                catalog_path="qr",
+            )
+
+            with self.assertRaises(MappingConflictError) as raised:
+                sync.sync_once()
+            sync.report_failure(raised.exception)
+
+        self.assertEqual(len(api.updates), 1)
+        _, content, rendered = api.updates[0]
+        self.assertIn(r"HQR12: equipment/tool\-a, equipment/tool\-b", content)
+        self.assertIn("[HQR8](https://wiki.example.test/equipment/old-tool)", content)
+        self.assertIn("HQR12: equipment/tool-a, equipment/tool-b", rendered)
+        self.assertNotIn("Old catalog", content)
 
     def test_sync_reuses_cache_when_page_has_not_changed(self):
         page = Page("1", "equipment/tool", "Tool", "en", "1")

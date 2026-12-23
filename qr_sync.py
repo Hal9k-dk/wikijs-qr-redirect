@@ -58,11 +58,13 @@ class WikiJsApi:
         site_id: str,
         token: str,
         locale: str,
+        write_token: str | None = None,
         timeout: int = 30,
     ) -> None:
         self.base_url = normalize_api_url(base_url)
         self.site_id = urllib.parse.quote(site_id, safe="")
         self.token = token
+        self.write_token = write_token or token
         self.locale = locale
         self.timeout = timeout
 
@@ -180,6 +182,44 @@ class WikiJsApi:
                 "check the token's page-source permissions"
             )
         return content
+
+    def update_page_content(self, page: Page, content: str, render: str) -> None:
+        page_id = urllib.parse.quote(page.id, safe="")
+        request = urllib.request.Request(
+            f"{self.base_url}/sites/{self.site_id}/pages/{page_id}",
+            data=json.dumps(
+                {
+                    "content": content,
+                    "render": render,
+                    "reasonForChange": "Refresh QR code mapping",
+                }
+            ).encode("utf-8"),
+            headers={
+                "Accept": "application/json",
+                "Authorization": f"Bearer {self.write_token}",
+                "Content-Type": "application/json",
+            },
+            method="PATCH",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                body = response.read()
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", "replace")
+            raise WikiJsApiError(f"Wiki.js API returned HTTP {exc.code}: {detail}") from exc
+        except (urllib.error.URLError, TimeoutError) as exc:
+            raise WikiJsApiError(f"Could not reach Wiki.js API: {exc}") from exc
+        try:
+            result = json.loads(body)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise WikiJsApiError("Wiki.js API returned invalid JSON after updating QR catalog") from exc
+        if not isinstance(result, dict) or result.get("ok") is not True:
+            detail = (
+                result.get("message", "unexpected response")
+                if isinstance(result, dict)
+                else "unexpected response"
+            )
+            raise WikiJsApiError(f"Wiki.js did not update the QR catalog: {detail}")
 
 
 def load_cache(path: Path) -> dict[str, dict]:
@@ -362,6 +402,92 @@ def render_mapping_html(mapping: dict[str, dict[str, str]], prefix: str) -> str:
     )
 
 
+def load_published_mapping(path: Path) -> dict[str, dict[str, str]]:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError("Published QR map is not a JSON object")
+    mapping = {}
+    for code, entry in value.items():
+        if (
+            not isinstance(code, str)
+            or not QR_CODE_RE.fullmatch(code)
+            or not isinstance(entry, dict)
+            or not isinstance(entry.get("path"), str)
+            or not isinstance(entry.get("title"), str)
+        ):
+            raise ValueError("Published QR map contains an invalid entry")
+        mapping[code] = {"path": entry["path"], "title": entry["title"]}
+    return mapping
+
+
+def escape_markdown(value: str) -> str:
+    escaped = html.escape(value, quote=False)
+    for character in "\\`*_{}[]()#+-.!|>":
+        escaped = escaped.replace(character, f"\\{character}")
+    return escaped
+
+
+def render_catalog(
+    mapping: dict[str, dict[str, str]],
+    prefix: str,
+    error_message: str | None = None,
+) -> tuple[str, str]:
+    markdown_rows = []
+    html_rows = []
+    for code in sorted(mapping, key=lambda value: int(value[3:])):
+        entry = mapping[code]
+        url = target_url(prefix, entry["path"])
+        escaped_title = escape_markdown(entry["title"])
+        escaped_path = escape_markdown(entry["path"])
+        markdown_rows.append(
+            f"| [{code}]({url}) | [{escaped_title}]({url}) | {escaped_path} |"
+        )
+        html_rows.append(
+            "<tr><td><a href=\""
+            + html.escape(url, quote=True)
+            + "\">"
+            + html.escape(code)
+            + "</a></td><td><a href=\""
+            + html.escape(url, quote=True)
+            + "\">"
+            + html.escape(entry["title"])
+            + "</a></td><td>"
+            + html.escape(entry["path"])
+            + "</td></tr>"
+        )
+    warning_markdown = ""
+    warning_html = ""
+    if error_message:
+        safe_message = " ".join(error_message.split())
+        warning_markdown = (
+            f"> **QR mapping refresh issue:** {escape_markdown(safe_message)}\n>\n"
+            "> The last valid mapping is shown below.\n\n"
+        )
+        warning_html = (
+            '<p><strong>QR mapping refresh issue:</strong> '
+            + html.escape(safe_message)
+            + "</p>\n<p>The last valid mapping is shown below.</p>\n"
+        )
+    markdown = (
+        "# QR code mapping\n\n"
+        + warning_markdown
+        + "| Code | Page | Path |\n| --- | --- | --- |\n"
+        + "\n".join(markdown_rows)
+        + "\n"
+    )
+    rendered = (
+        "<h1>QR code mapping</h1>\n"
+        + warning_html
+        + "<table><thead><tr><th>Code</th><th>Page</th><th>Path</th></tr></thead><tbody>\n"
+        + "\n".join(html_rows)
+        + "\n</tbody></table>\n"
+    )
+    return markdown, rendered
+
+
 def atomic_write(path: Path, content: str) -> bool:
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -391,6 +517,7 @@ class QrSynchronizer:
         excluded_paths: set[str],
         overrides: dict[str, str],
         reload_nginx: Callable[[], None] | None = None,
+        catalog_path: str | None = None,
     ) -> None:
         self.api = api
         self.output_dir = output_dir
@@ -399,6 +526,9 @@ class QrSynchronizer:
         self.excluded_paths = excluded_paths
         self.overrides = overrides
         self.reload_nginx = reload_nginx
+        self.catalog_path = (
+            normalize_page_path(catalog_path) if catalog_path is not None else None
+        )
         self.reload_pending = False
 
     def sync_once(self) -> bool:
@@ -412,6 +542,23 @@ class QrSynchronizer:
             self.excluded_paths,
             self.overrides,
         )
+        if self.catalog_path is not None:
+            catalog_page = next(
+                (
+                    page for page in pages
+                    if normalize_page_path(page.path) == self.catalog_path
+                ),
+                None,
+            )
+            if catalog_page is None:
+                raise WikiJsApiError(
+                    f"QR catalog page {self.catalog_path!r} does not exist"
+                )
+            catalog_content, catalog_render = render_catalog(mapping, self.prefix)
+            if self.api.get_page_content(catalog_page) != catalog_content:
+                self.api.update_page_content(
+                    catalog_page, catalog_content, catalog_render
+                )
         redirect_map = render_redirect_map(mapping, self.prefix, self.not_found_url)
         json_map = render_json_map(mapping, self.prefix)
         mapping_html = render_mapping_html(mapping, self.prefix)
@@ -431,6 +578,29 @@ class QrSynchronizer:
             self.reload_pending = False
         LOG.info("Synchronized %d QR codes from %d pages", len(mapping), len(pages))
         return changed
+
+    def report_failure(self, error: Exception) -> None:
+        if self.catalog_path is None:
+            return
+        pages = self.api.list_pages()
+        catalog_page = next(
+            (
+                page for page in pages
+                if normalize_page_path(page.path) == self.catalog_path
+            ),
+            None,
+        )
+        if catalog_page is None:
+            raise WikiJsApiError(f"QR catalog page {self.catalog_path!r} does not exist")
+        mapping = load_published_mapping(self.output_dir / "qr-map.json")
+        error_message = (
+            str(error)
+            if isinstance(error, MappingConflictError)
+            else "The QR map refresh failed. Check service logs for details."
+        )
+        content, rendered = render_catalog(mapping, self.prefix, error_message)
+        if self.api.get_page_content(catalog_page) != content:
+            self.api.update_page_content(catalog_page, content, rendered)
 
 
 def read_overrides(path: str | None) -> dict[str, str]:
@@ -477,6 +647,7 @@ def run() -> int:
         base_url = os.environ.get("WIKIJS_BASE_URL", "http://127.0.0.1:3000")
         site_id = os.environ["WIKIJS_SITE_ID"]
         token = os.environ["WIKIJS_TOKEN"]
+        write_token = os.environ.get("WIKIJS_WRITE_TOKEN") or token
         locale = os.environ.get("WIKIJS_LOCALE", "en")
         prefix = os.environ.get("QR_PREFIX", "https://wiki-js.hal9k.dk")
         not_found_url = os.environ.get(
@@ -492,10 +663,16 @@ def run() -> int:
             for value in os.environ.get("QR_EXCLUDED_PATHS", "qr").split(",")
             if value.strip()
         }
+        catalog_path = os.environ.get("QR_CATALOG_PATH", "qr").strip()
+        if catalog_path:
+            catalog_path = normalize_page_path(catalog_path)
+            excluded_paths.add(catalog_path)
+        else:
+            catalog_path = None
         overrides = read_overrides(os.environ.get("QR_OVERRIDES_FILE"))
         target_url(prefix, "health-check")
         target_url(not_found_url, "health-check")
-        api = WikiJsApi(base_url, site_id, token, locale)
+        api = WikiJsApi(base_url, site_id, token, locale, write_token)
         synchronizer = QrSynchronizer(
             api,
             output_dir,
@@ -504,6 +681,7 @@ def run() -> int:
             excluded_paths,
             overrides,
             _reload_nginx,
+            catalog_path,
         )
     except (KeyError, ValueError, OSError, json.JSONDecodeError) as exc:
         LOG.error("Invalid configuration: %s", exc)
@@ -521,8 +699,12 @@ def run() -> int:
                 return int(nginx.returncode or 1)
             try:
                 synchronizer.sync_once()
-            except Exception:
+            except Exception as exc:
                 LOG.exception("QR map refresh failed; retaining the last valid map")
+                try:
+                    synchronizer.report_failure(exc)
+                except Exception:
+                    LOG.exception("Could not publish the QR refresh error to Wiki.js")
             for _ in range(interval):
                 if nginx.poll() is not None:
                     return int(nginx.returncode or 1)

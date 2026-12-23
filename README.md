@@ -17,12 +17,18 @@ Create `.env` from `.env.example` and set:
 - `WIKIJS_SITE_ID`: the Wiki.js site UUID.
 - `WIKIJS_TOKEN`: a dedicated bearer token whose account can list pages and
   read page source for every QR-linked page. Keep the token out of Git.
+- `WIKIJS_WRITE_TOKEN`: optional token for publishing the generated catalog;
+  defaults to `WIKIJS_TOKEN`. Grant it permission to edit only the catalog page
+  where possible.
 - `WIKIJS_LOCALE`: the locale to scan.
 - `QR_PREFIX`: the public Wiki.js URL prefix used for redirects.
 - `QR_NOT_FOUND_URL`: destination for unknown codes.
 - `QR_POLL_INTERVAL_SECONDS`: refresh interval (minimum 15 seconds).
-- `QR_EXCLUDED_PATHS`: comma-separated page paths to omit from scanning. The
-  default excludes `qr`, so codes printed in the catalog don't self-register.
+- `QR_CATALOG_PATH`: existing Wiki.js page to keep updated with the current
+  mapping. Defaults to `qr`; set it to an empty value to disable page updates.
+- `QR_EXCLUDED_PATHS`: comma-separated additional page paths to omit from
+  scanning. The catalog page is excluded automatically so its codes don't
+  self-register.
 
 Then build and start the container:
 
@@ -33,8 +39,13 @@ docker compose up -d --build
 ```
 
 The service writes `redirect-map.conf`, `qr-map.json`, and `mapping.html` in a
-persistent Docker volume. `https://qr.hal9k.dk/mapping.html` can be proxied to
-the container for the live code catalog.
+persistent Docker volume. It also updates the existing Wiki.js catalog page
+(`qr` by default) with the current mapping. The catalog page must already exist;
+an API or write-permission error leaves the previous local redirect map intact.
+`https://qr.hal9k.dk/mapping.html` can also be proxied to the container for the
+live code catalog. If a refresh fails, the Wiki.js catalog shows an alert while
+retaining the last valid mapping; duplicate-code alerts include the conflicting
+codes and page paths. Other failures are detailed in the container logs.
 
 ## Duplicate code handling
 
