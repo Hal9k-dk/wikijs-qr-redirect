@@ -11,6 +11,7 @@ from qr_sync import (
     WikiJsApi,
     build_mapping,
     normalize_api_url,
+    render_catalog,
     render_redirect_map,
 )
 
@@ -129,6 +130,24 @@ class QrSyncTests(unittest.TestCase):
                 "render": "<h1>QR codes</h1>",
                 "reasonForChange": "Refresh QR code mapping",
             },
+        )
+
+    def test_catalog_starts_with_last_updated_line(self):
+        content, rendered = render_catalog(
+            {
+                "HQR12": {
+                    "path": "equipment/tool",
+                    "title": "Tool",
+                }
+            },
+            "https://wiki.example.test",
+        )
+
+        self.assertIn("# QR code mapping\n\n**Last updated:** ", content)
+        self.assertIn(
+            "<h1>QR code mapping</h1>\n"
+            '<p>Last updated: <time datetime="',
+            rendered,
         )
 
     def test_sync_generates_map_and_excludes_catalog_page(self):

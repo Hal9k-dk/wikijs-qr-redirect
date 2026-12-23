@@ -17,6 +17,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
@@ -368,8 +369,14 @@ def render_json_map(mapping: dict[str, dict[str, str]], prefix: str) -> str:
     return json.dumps(result, ensure_ascii=False, indent=2) + "\n"
 
 
+def format_last_updated(updated_at: datetime | None = None) -> str:
+    timestamp = updated_at or datetime.now(timezone.utc)
+    return timestamp.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
 def render_mapping_html(mapping: dict[str, dict[str, str]], prefix: str) -> str:
     rows = []
+    last_updated = format_last_updated()
     for code in sorted(mapping, key=lambda value: int(value[3:])):
         entry = mapping[code]
         url = target_url(prefix, entry["path"])
@@ -395,6 +402,7 @@ def render_mapping_html(mapping: dict[str, dict[str, str]], prefix: str) -> str:
         "padding:0 1rem}table{border-collapse:collapse;width:100%}th,td{text-align:left;"
         "padding:.4rem .7rem;border-bottom:1px solid #ccc}code{white-space:nowrap}</style>\n"
         "</head>\n<body>\n<h1>QR code mapping</h1>\n"
+        f"<p>Last updated: <time datetime=\"{last_updated}\">{last_updated}</time></p>\n"
         f"<p>{len(mapping)} codes</p>\n"
         "<table><thead><tr><th>Code</th><th>Page</th><th>Path</th></tr></thead><tbody>\n"
         + "\n".join(rows)
@@ -437,6 +445,7 @@ def render_catalog(
 ) -> tuple[str, str]:
     markdown_rows = []
     html_rows = []
+    last_updated = format_last_updated()
     for code in sorted(mapping, key=lambda value: int(value[3:])):
         entry = mapping[code]
         url = target_url(prefix, entry["path"])
@@ -473,6 +482,7 @@ def render_catalog(
         )
     markdown = (
         "# QR code mapping\n\n"
+        f"**Last updated:** {last_updated}\n\n"
         + warning_markdown
         + "| Code | Page | Path |\n| --- | --- | --- |\n"
         + "\n".join(markdown_rows)
@@ -480,6 +490,7 @@ def render_catalog(
     )
     rendered = (
         "<h1>QR code mapping</h1>\n"
+        f'<p>Last updated: <time datetime="{last_updated}">{last_updated}</time></p>\n'
         + warning_html
         + "<table><thead><tr><th>Code</th><th>Page</th><th>Path</th></tr></thead><tbody>\n"
         + "\n".join(html_rows)
